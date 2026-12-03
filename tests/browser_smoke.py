@@ -8,11 +8,11 @@ import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from test_analysis import synthetic, OPTIONS
-r,t=synthetic()
+r,t=synthetic({**OPTIONS,'pixel_nm':.003})
 # A reproducible 0.1%-of-peak noise floor exercises realistic browser fitting.
 # Perfect zero-residual data make relative DE convergence needlessly expensive.
 t[0] = t[0] + np.random.default_rng(42).normal(0, .5, 1024)
-payload={'R':[row.tolist() for row in r],'T':[row.tolist() for row in t],'options':OPTIONS}
+payload={'R':[row.tolist() for row in r],'T':[row.tolist() for row in t],'options':{**OPTIONS,'pixel_nm':.003}}
 output=Path('test-results');output.mkdir(exist_ok=True)
 def spe(row, second=None, bad_y=None):
  header=bytearray(4100);struct.pack_into('<H',header,42,1024);struct.pack_into('<H',header,656,64);struct.pack_into('<i',header,1446,2);struct.pack_into('<h',header,108,0);struct.pack_into('<f',header,1992,2.5)
@@ -55,7 +55,8 @@ with sync_playwright() as p:
   page.locator('#'+key+'-file').set_input_files({'name':key+'.spe','mimeType':'application/octet-stream','buffer':fixtures[key]})
   page.wait_for_function(f"document.querySelectorAll('#{key}-frames input').length===2")
  assert page.locator('html').get_attribute('lang')=='en'
- assert page.locator('input[type=number]').evaluate_all('(els)=>els.every(el=>el.value==="0")')
+ assert page.locator('#pixel_nm').input_value()=='0.002266'
+ assert page.locator('input[type=number]').evaluate_all('(els)=>els.every(el=>el.id==="pixel_nm"||el.value==="0")')
  assert not __import__('re').search('[가-힣]',page.locator('body').inner_text())
  for key in ['r','b','r2','b2','t']:
   assert page.locator('#'+key+'-all').evaluate('(el)=>el.indeterminate')
@@ -75,7 +76,7 @@ with sync_playwright() as p:
  page.locator('#run').click();assert 'First' in page.locator('#status').inner_text()
  page.locator('#b2-all').check()
  page.locator('#subtract').click()
- for key,value in {'y-from':4,'y-to':60,'y-step':1,'n1':475,'n2':485,'ELR':1,'ELT':1,'shot_R':6,'shot_T':1,'fwhm':8,'model_oversample':16}.items():
+ for key,value in {'y-from':4,'y-to':60,'y-step':1,'n1':475,'n2':485,'ELR':1,'ELT':1,'shot_R':6,'shot_T':1,'fwhm':8,'model_oversample':16,'pixel_nm':.003}.items():
   page.locator('#'+key).fill(str(value))
  for key in ['r','t']:
   canvas=page.locator('#'+key+'-preview')
@@ -104,6 +105,10 @@ with sync_playwright() as p:
  for bad in ['0','1.5']:
   page.locator('#model_oversample').fill(bad);page.locator('#run').click();assert 'oversampling' in page.locator('#status').inner_text()
  page.locator('#model_oversample').fill('16')
+ for bad in ['0','-0.001']:
+  page.locator('#pixel_nm').fill(bad);page.locator('#run').click();assert 'dispersion' in page.locator('#status').inner_text()
+ page.locator('#pixel_nm').fill('0.003')
+ assert '0.003 nm/pixel' in page.locator('#pixel-display').inner_text()
  page.locator('#fwhm').fill('0');page.locator('#run').click();assert 'FWHM' in page.locator('#status').inner_text();page.locator('#fwhm').fill('8')
  page.locator('#ELT').fill('0');page.locator('#run').click();assert 'positive' in page.locator('#status').inner_text();page.locator('#ELT').fill('1')
  with page.expect_download() as dl:page.locator('#export-signals').click()
@@ -119,7 +124,7 @@ with sync_playwright() as p:
  assert not page.locator('#results').evaluate('(el)=>el.hidden'), page.locator('#status').inner_text()
  assert page.locator('#result-body tr').count()==3
  cells=page.locator('#result-body tr').first.locator('td').all_text_contents();print('RESULT',cells,flush=True)
- assert abs(float(cells[2])-30)<2 and abs(float(cells[3])-15)<2 and cells[6]=='Converged'
+ assert abs(float(cells[2])-30)<2 and float(cells[3])==float(cells[2]) and cells[6]=='Converged'
  assert page.locator('#spectra-list .spectrum-card').count()==3
  for index in [0,2]:
   assert page.locator('#spectrum-'+str(index)).is_visible()
@@ -147,9 +152,16 @@ with sync_playwright() as p:
  assert 'max(file1 - file2, 0)' in data['metadata']['rayleigh_formula']
  assert data['rows'][1]['ne'] is None and data['rows'][1]['status']=='failed'
  assert data['rows'][2]['index']==2
+ assert data['options']['pixel_nm']==.003 and data['metadata']['pixel_nm']==.003
+ assert data['options']['temperature_constraint']=='Ti=Te' and data['metadata']['temperature_constraint']=='Ti=Te'
+ assert abs((data['wavelengths'][1]-data['wavelengths'][0])-.003)<1e-12
+ assert all(row['Ti']==row['Te'] for row in data['rows'] if row['status']=='ok')
+ assert 'Ti = Te' in page.locator('#result-meta').inner_text()
  import csv,io
  records=list(csv.DictReader(io.StringIO(exported['CTS_results.csv'])))
  assert all(row['model_oversample']=='16' for row in records)
+ assert all(float(row['pixel_nm'])==.003 and row['temperature_constraint']=='Ti=Te' for row in records)
+ assert all(row['Ti']==row['Te'] for row in records if row['status']=='ok')
  assert records[1]['bin_number']=='2' and records[1]['y_from']=='1' and records[1]['ne']==''
  assert records[1]['error_stage']=='thomson_integral' and records[2]['status']=='ok'
  assert not __import__('re').search('[가-힣]',page.locator('body').inner_text())
@@ -159,6 +171,7 @@ with sync_playwright() as p:
  page.wait_for_function("document.querySelector('#t-name').textContent.includes('flat.spe')")
  page.locator('#model_oversample').fill('32')
  assert page.locator('#results').evaluate('(el)=>el.hidden')
+ page.locator('#pixel_nm').fill('0.0015')
  page.locator('#fwhm').fill('4.8')
  page.locator('#run').click()
  page.wait_for_function("!document.querySelector('#results').hidden",timeout=30000)
@@ -168,10 +181,17 @@ with sync_playwright() as p:
  assert '0 succeeded, 3 failed' in page.locator('#status').inner_text()
  assert 'FWHM 4.8 px' in page.locator('#result-meta').inner_text()
  assert 'Model oversampling 32×' in page.locator('#result-meta').inner_text()
+ assert 'Dispersion 0.0015 nm/pixel' in page.locator('#result-meta').inner_text()
+ downloads.clear()
+ with page.expect_download():page.locator('#export-results').click()
+ page.wait_for_timeout(500)
+ rerun=json.loads(next(Path(d.path()).read_text() for d in downloads if d.suggested_filename=='CTS_results.json'))
+ assert rerun['options']['pixel_nm']==.0015 and rerun['metadata']['pixel_nm']==.0015
+ assert abs((rerun['wavelengths'][1]-rerun['wavelengths'][0])-.0015)<1e-12
  page.screenshot(path=str(output/'all-failed.png'),full_page=True)
  page.locator('#n1').fill('474');assert page.locator('#results').evaluate('(el)=>el.hidden')
  page.set_viewport_size({'width':390,'height':844});page.screenshot(path=str(output/'mobile.png'),full_page=True)
  assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
  assert not errors, errors
- print('PASS zero defaults, English UI, select-all, overlays, zoom/pan/reset, four-file export, cancel, real mixed-success Python fit, preserved missing bins, FWHM, error exports, all-failed rerun, invalidation, mobile layout',flush=True)
+ print('PASS original dispersion default, other zero defaults, Ti=Te constraint, adjustable dispersion, English UI, select-all, overlays, zoom/pan/reset, four-file export, cancel, real mixed-success Python fit, preserved missing bins, FWHM, error exports, all-failed rerun, invalidation, mobile layout',flush=True)
  browser.close()

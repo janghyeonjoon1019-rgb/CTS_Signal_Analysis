@@ -7,17 +7,18 @@ import analysis as a
 OPTIONS = dict(n1=475, n2=485, ELR=1, ELT=1, shot_R=6, shot_T=1, fwhm=8)
 
 
-def synthetic():
-    a.configure(OPTIONS)
+def synthetic(options=None, center=480):
+    options = dict(OPTIONS if options is None else options)
+    a.configure(options)
     x = np.arange(1024)
-    density, te, ti = 1e25, 30., 15.
-    t = 100 + 500*a.custom_thomson_model(a.wavelengths, density, te, ti, 480, 0)
+    density, te, ti = 1e25, 30., 30.
+    t = 100 + 500*a.custom_thomson_model(a.wavelengths, density, te, ti, center, 0)
     c = a.calc_center(t)
     it, _ = a.calc_intensity_thomson(t, c)
     alpha = .8*np.sqrt(density/te*1e-22)
     z = a.get_z_avg(density, te)
     si = z*alpha**4/(1+alpha**2)/(1+alpha**2*(1+z*te/ti))
-    target = 2.5e25*it*6/(132*si*density)
+    target = 2.5e25*it*options['ELR']/options['ELT']*options['shot_R']/options['shot_T']/(132*si*density)
     r = np.exp(-.5*((x-480)/10)**2)
     integral, _ = a.calc_intensity_rayleigh(r)
     return [100+r*target/integral], [t]
@@ -26,17 +27,27 @@ def synthetic():
 class AnalysisTest(unittest.TestCase):
     def test_single_bin_recovers_synthetic_temperatures(self):
         r, t = synthetic()
-        out = a.analyze(r, t, OPTIONS)
+        original_fit = a.Model.fit
+        def constrained_fit(model, data, params, **kwargs):
+            self.assertEqual(params['Ti'].expr, 'Te')
+            self.assertFalse(params['Ti'].vary)
+            return original_fit(model, data, params, **kwargs)
+        with patch.object(a.Model, 'fit', new=constrained_fit), patch.object(a, 'custom_thomson_model', wraps=a.custom_thomson_model) as evaluated:
+            out = a.analyze(r, t, OPTIONS)
+        self.assertTrue(evaluated.call_args_list)
+        self.assertTrue(all(call.args[2] == call.args[3] for call in evaluated.call_args_list))
         row = out['rows'][0]
         self.assertTrue(row['converged'])
         self.assertAlmostEqual(row['Te'], 30, delta=2)
-        self.assertAlmostEqual(row['Ti'], 15, delta=2)
+        self.assertEqual(row['Ti'], row['Te'])
         self.assertAlmostEqual(row['ne']/1e25, 1, delta=.15)
         self.assertAlmostEqual(row['fitted_center'], 480, delta=1)
         self.assertEqual(row['width'], 0)
         self.assertEqual(len(row['fit']), 1024)
         self.assertEqual(len(out['wavelengths']), 1024)
         self.assertEqual(out['options']['model_oversample'],16)
+        self.assertEqual(out['options']['pixel_nm'],2.266/1000)
+        self.assertEqual(out['options']['temperature_constraint'],'Ti=Te')
         self.assertTrue(np.all(np.isfinite(row['fit'])))
 
     def test_invalid_inputs_fail_before_fitting(self):
@@ -66,7 +77,7 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(observed[0][0], 0)
         self.assertTrue(valid['converged'])
         self.assertAlmostEqual(valid['Te'], 30, delta=2)
-        self.assertAlmostEqual(valid['Ti'], 15, delta=2)
+        self.assertEqual(valid['Ti'], valid['Te'])
         self.assertTrue(valid['warnings'])
         json.dumps(out, allow_nan=False)
 
@@ -156,3 +167,37 @@ class AnalysisTest(unittest.TestCase):
         for bad in [0,-1,1.5,float('nan'),float('inf')]:
             with self.assertRaisesRegex(ValueError,'oversampling'):
                 a.configure(dict(OPTIONS,model_oversample=bad))
+
+    def test_dispersion_controls_axis_and_resets_to_original_default(self):
+        for value in [.003, .0015, .002266]:
+            a.configure(dict(OPTIONS, pixel_nm=value))
+            expected=532+(np.arange(1024)-a.centerpixel+1)*value
+            np.testing.assert_array_equal(a.wavelengths,expected)
+            self.assertEqual(a.pixel,value)
+            self.assertFalse(np.any(a.Mask[475:486]))
+            # A two-pixel model shift uses the same nm/pixel calibration.
+            with patch.object(a.thomson,'spectral_density',return_value=(1.,np.ones(1023*a.MODEL_OVERSAMPLE+1))) as spectral:
+                a.custom_thomson_model(a.wavelengths,1e25,30,30,a.centerpixel+2,0)
+            fine=np.linspace(expected[0],expected[-1],1023*a.MODEL_OVERSAMPLE+1)-2*value
+            np.testing.assert_array_equal(spectral.call_args.args[0].to_value('nm'),fine)
+        a.configure(dict(OPTIONS,pixel_nm=.003))
+        a.configure(OPTIONS)
+        self.assertEqual(a.pixel,2.266/1000)
+        for bad in [0,-1,float('nan'),float('inf')]:
+            with self.assertRaisesRegex(ValueError,'dispersion'):
+                a.configure(dict(OPTIONS,pixel_nm=bad))
+        a.configure(OPTIONS)
+
+    def test_equal_temperature_recovery_with_different_dispersion_and_velocity(self):
+        options=dict(OPTIONS,pixel_nm=.003)
+        r,t=synthetic(options,center=478)
+        out=a.analyze(r,t,options)
+        row=out['rows'][0]
+        self.assertEqual(row['status'],'ok',row['error'])
+        self.assertAlmostEqual(row['Te'],30,delta=2)
+        self.assertEqual(row['Te'],row['Ti'])
+        self.assertAlmostEqual(row['ne']/1e25,1,delta=.15)
+        self.assertEqual(out['options']['pixel_nm'],.003)
+        expected=(480-row['center'])*.003/532*3e8/np.sin(np.deg2rad(135/2))/2
+        self.assertAlmostEqual(row['velocity'],expected,places=8)
+        json.dumps(out,allow_nan=False)

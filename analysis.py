@@ -13,6 +13,7 @@ from lmfit import Model, Parameters
 
 probe_wavelength = 532 # nm
 pixel = 2.266 / 1000 # nm
+DEFAULT_PIXEL_NM = pixel
 
 """
 人の触って良いところ
@@ -216,7 +217,10 @@ def custom_thomson_model(wavelengths, ne, Te, Ti, center, width):
 
 def configure(options):
     global n1, n2, N1, N2, centerpixel, wavelengths, Mask, ELR, ELT, shot_R, shot_T, fwhm, sigma
-    global MODEL_OVERSAMPLE
+    global MODEL_OVERSAMPLE, pixel
+    pixel = float(options.get('pixel_nm', DEFAULT_PIXEL_NM))
+    if not np.isfinite(pixel) or pixel <= 0:
+        raise ValueError('Wavelength dispersion must be a finite positive value in nm/pixel.')
     factor = float(options.get('model_oversample', DEFAULT_MODEL_OVERSAMPLE))
     if not np.isfinite(factor) or factor < 1 or not factor.is_integer():
         raise ValueError('Model oversampling must be a positive integer (e.g. 16, 32 or 64).')
@@ -292,7 +296,8 @@ def _fit_bin(r, t, center, width, index, context):
         model = Model(fit_model, independent_vars=['wavelengths'])
         params = model.make_params(Te=old_te, Ti=old_ti, center=center)
         params['Te'].set(min=1, max=70)
-        params['Ti'].set(min=1, max=70)
+        # Ti remains in the result schema, but only Te is a free temperature.
+        params['Ti'].set(expr='Te')
         params['center'].set(min=center-10, max=center+10)
         result = model.fit(net[Mask], params, wavelengths=wavelengths[Mask],
                            method='differential_evolution', fit_kws={'seed': 42}, max_nfev=12000)
@@ -323,8 +328,11 @@ def _fit_bin(r, t, center, width, index, context):
 def analyze(rayleigh, thomson_data, options, progress=None, on_bin_error=None):
     options = dict(options)
     options.setdefault('fwhm', 8.)
+    options.setdefault('pixel_nm', DEFAULT_PIXEL_NM)
     configure(options)
     options['model_oversample'] = MODEL_OVERSAMPLE
+    options['pixel_nm'] = pixel
+    options['temperature_constraint'] = 'Ti=Te'
     R, T = np.asarray(rayleigh, dtype=float), np.asarray(thomson_data, dtype=float)
     if R.ndim != 2 or R.shape != T.shape or R.shape[1] != 1024 or len(R) == 0:
         raise ValueError('R and T must have matching Y bins and 1024 columns.')
